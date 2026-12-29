@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'native.dart';
+import 'projects.dart';
 import 'sqlite.dart';
 
 enum StowApp {
@@ -81,6 +82,10 @@ class Suite {
   Future<void> browse(String address) =>
       Process.start('rundll32', ['url.dll,FileProtocolHandler', address],
           mode: ProcessStartMode.detached);
+
+  /// Shows a file in its folder.
+  Future<void> reveal(String path) =>
+      Process.start('explorer', ['/select,', path], mode: ProcessStartMode.detached);
 
   Snapshot read() {
     final recent = <Recent>[], apps = <StowApp, AppStatus>{};
@@ -213,43 +218,89 @@ class Suite {
   }
 
   /// Talestow's folder with books: from its settings, else its folder in Documents.
-  Directory get _books {
+  Directory get books {
     final folder = home('Talestow'), settings = File(p.join(folder, 'settings.json'));
     if (settings.existsSync()) {
       final chosen = (jsonDecode(settings.readAsStringSync()) as Map)['library'];
       if (chosen is String && chosen.isNotEmpty) return Directory(chosen);
     }
     if ((_env['TALESTOW_HOME'] ?? '').isNotEmpty) return Directory(p.join(folder, 'Books'));
-    final profile = _env['USERPROFILE'] ?? '.';
-    return [
-      for (final base in [_env['OneDrive'], profile])
-        if (base != null) Directory(p.join(base, 'Documents', 'Talestow'))
-    ].firstWhere((d) => d.existsSync(), orElse: () => Directory(p.join(profile, 'Documents', 'Talestow')));
+    return Directory(p.join(documents, 'Talestow'));
+  }
+
+  /// Windows' Documents folder, which OneDrive may have moved.
+  String get documents {
+    final profile = _env['USERPROFILE'] ?? '.', cloud = _env['OneDrive'] ?? '';
+    final moved = p.join(cloud, 'Documents');
+    return cloud.isNotEmpty && Directory(moved).existsSync()
+        ? moved
+        : p.join(profile, 'Documents');
+  }
+
+  Map? _book(Directory d) {
+    try {
+      final j = jsonDecode(File(p.join(d.path, 'book.json')).readAsStringSync());
+      return j is Map ? j : null;
+    } on Object {
+      return null; // not a book, or Talestow mends it from its backup
+    }
+  }
+
+  static List<Map> _scenes(Map book) => [
+        for (final c in (book['chapters'] as List? ?? []))
+          for (final s in ((c as Map)['scenes'] as List? ?? [])) s as Map
+      ];
+
+  /// The books in Talestow: folder name and title.
+  Map<String, String> bookTitles() {
+    final folder = books;
+    if (!folder.existsSync()) return {};
+    return {
+      for (final d in folder.listSync().whereType<Directory>())
+        if (_book(d) case final book?)
+          p.basename(d.path): '${book['title'] ?? p.basename(d.path)}'
+    };
+  }
+
+  /// A book's scenes, and what is pinned to its scenes and story notes.
+  (List<Kept>, List<Kept>) bookItems(String folder) {
+    final book = _book(Directory(p.join(books.path, folder)));
+    if (book == null) return ([], []);
+    String s(Object? o) => o is String ? o : '';
+    final scenes = _scenes(book);
+    return (
+      [
+        for (final x in scenes)
+          Kept(
+              title: s(x['title']).trim().isEmpty ? 'Untitled scene' : s(x['title']),
+              text: s(x['synopsis']),
+              link: _link('talestow://scene', {'book': folder, 'id': x['id']}))
+      ],
+      [
+        for (final x in [...scenes, ...(book['story'] as List? ?? []).whereType<Map>()])
+          for (final pin in (x['pins'] as List? ?? []).whereType<Map>())
+            Kept(
+                title: s(pin['title']),
+                from: '${s(pin['from'])} · pinned to ${s(x['title'])}',
+                text: s(pin['text']),
+                link: s(pin['link']))
+      ]
+    );
   }
 
   (String, List<Recent>) _talestow() {
-    final folder = _books;
+    final folder = books;
     if (!folder.existsSync()) return ('The books folder isn\'t there: ${folder.path}', []);
     final now = DateTime.now();
     final day = '${now.year}-${'${now.month}'.padLeft(2, '0')}-${'${now.day}'.padLeft(2, '0')}';
     final recent = <Recent>[];
-    var books = 0, today = 0;
+    var count = 0, today = 0;
     for (final d in folder.listSync().whereType<Directory>()) {
-      final file = File(p.join(d.path, 'book.json'));
-      if (!file.existsSync()) continue;
-      books++;
-      final Object? j;
-      try {
-        j = jsonDecode(file.readAsStringSync());
-      } on FormatException {
-        continue; // Talestow mends it from its backup
-      }
-      if (j is! Map) continue;
+      final j = _book(d);
+      if (j == null) continue;
+      count++;
       if ((j['days'] as Map?)?[day] case final int n when n > 0) today += n;
-      final scenes = [
-        for (final c in (j['chapters'] as List? ?? []))
-          for (final s in ((c as Map)['scenes'] as List? ?? [])) s as Map
-      ];
+      final scenes = _scenes(j);
       final lastId = j['lastScene'];
       final last = scenes.where((s) => s['id'] == lastId).firstOrNull ??
           scenes.firstOrNull;
@@ -260,12 +311,12 @@ class Suite {
           title.isEmpty ? 'Untitled scene' : title,
           'Scene · ${j['title'] ?? p.basename(d.path)}',
           _link('talestow://scene', {'book': p.basename(d.path), 'id': last['id']}),
-          file.lastModifiedSync()));
+          File(p.join(d.path, 'book.json')).lastModifiedSync()));
     }
     recent.sort((a, b) => b.at.compareTo(a.at));
     return (
       [
-        if (books > 0) _s(books, 'book'),
+        if (count > 0) _s(count, 'book'),
         if (today > 0) '${_s(today, 'word')} today',
       ].join(' · '),
       recent

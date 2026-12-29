@@ -12,6 +12,12 @@ void CreateAndAttachConsole();
 // encoded in UTF-8. Returns an empty std::string on failure.
 std::string Utf8FromUtf16(const wchar_t* utf16_string);
 
+// Takes a UTF-8 std::string and returns it in UTF-16.
+std::wstring Utf16FromUtf8(const std::string& text);
+
+// Marks the WM_COPYDATA message that carries a talestow:// link to the open window.
+constexpr unsigned long long kOpenLinkMessage = 0x5453;
+
 // Gets the command line arguments passed in as a std::vector<std::string>,
 // encoded in UTF-8. Returns an empty std::vector<std::string> on failure.
 std::vector<std::string> GetCommandLineArguments();

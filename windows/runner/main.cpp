@@ -9,7 +9,8 @@
 #include "flutter_window.h"
 #include "utils.h"
 
-// Homestow runs once: a second launch brings the open window forward and quits.
+// Homestow runs once: a second launch hands its link (from another Stow app)
+// to the open window, brings it forward and quits.
 static bool HandOverToRunningCopy() {
   std::wstring name = L"Local\\Homestow.SingleInstance";
   wchar_t home[MAX_PATH];
@@ -28,6 +29,17 @@ static bool HandOverToRunningCopy() {
   }
   if (!other) {
     return false;
+  }
+  const std::vector<std::string> arguments = GetCommandLineArguments();
+  if (!arguments.empty()) {
+    std::wstring link = Utf16FromUtf8(arguments.front());
+    COPYDATASTRUCT data{};
+    data.dwData = static_cast<ULONG_PTR>(kOpenLinkMessage);
+    data.cbData = static_cast<DWORD>((link.size() + 1) * sizeof(wchar_t));
+    data.lpData = link.data();
+    DWORD_PTR result = 0;
+    ::SendMessageTimeoutW(other, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
+                          SMTO_ABORTIFHUNG, 5000, &result);
   }
   if (::IsIconic(other)) ::ShowWindow(other, SW_RESTORE);
   ::SetForegroundWindow(other);
