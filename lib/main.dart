@@ -1,23 +1,31 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui' show AppExitType;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:path/path.dart' as p;
 
+import 'src/model.dart';
+import 'src/projects.dart';
+import 'src/stow_links.dart';
 import 'src/suite.dart';
+import 'src/ui/backup_dialog.dart';
+import 'src/ui/projects_ui.dart';
 
-void main() {
+void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(HomestowApp(suite: Suite()));
+  final model = Model(Suite());
+  // Links from the other apps, while Homestow is open and when it starts.
+  const MethodChannel('homestow/native').setMethodCallHandler((call) async {
+    if (call.method == 'open' && call.arguments is String) model.take(call.arguments as String);
+  });
+  args.forEach(model.take);
+  runApp(HomestowApp(model: model));
 }
 
 class HomestowApp extends StatelessWidget {
-  const HomestowApp({super.key, required this.suite, this.background = true});
-  final Suite suite;
+  const HomestowApp({super.key, required this.model, this.background = true});
+  final Model model;
 
   /// Off in tests: read at once, and not every few seconds.
   final bool background;
@@ -33,13 +41,13 @@ class HomestowApp extends StatelessWidget {
         debugShowCheckedModeBanner: false,
         theme: theme(Brightness.light),
         darkTheme: theme(Brightness.dark),
-        home: HomePage(suite: suite, background: background));
+        home: HomePage(model: model, background: background));
   }
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, required this.suite, required this.background});
-  final Suite suite;
+  const HomePage({super.key, required this.model, required this.background});
+  final Model model;
   final bool background;
 
   @override
@@ -49,18 +57,21 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   Snapshot? _now;
   Timer? _timer;
-  bool _reading = false, _closeAfter = false;
+  bool _reading = false;
   late final AppLifecycleListener _life;
-  File get _settings => File(p.join(widget.suite.home('Homestow'), 'settings.json'));
+  final _box = TextEditingController();
+  Model get model => widget.model;
+  Suite get suite => model.suite;
 
   @override
   void initState() {
     super.initState();
-    try {
-      _closeAfter = (jsonDecode(_settings.readAsStringSync()) as Map)['closeAfter'] == true;
-    } on Object {
-      // Not saved yet.
-    }
+    model.addListener(_changed);
+    model.incoming.addListener(_incoming);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _changed();
+      _incoming();
+    });
     _life = AppLifecycleListener(onResume: _start, onHide: () => _timer?.cancel());
     _start();
   }
@@ -69,7 +80,27 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     _timer?.cancel();
     _life.dispose();
+    _box.dispose();
+    model.removeListener(_changed);
+    model.incoming.removeListener(_incoming);
     super.dispose();
+  }
+
+  void _changed() {
+    if (!mounted) return;
+    setState(() {});
+    final problem = model.problem;
+    if (problem == null) return;
+    model.problem = null;
+    say(context, problem);
+  }
+
+  void _incoming() {
+    final kept = model.incoming.value;
+    if (kept == null || !mounted) return;
+    model.incoming.value = null;
+    Navigator.of(context).popUntil((r) => r.isFirst);
+    keepIn(context, model, kept);
   }
 
   void _start() {
@@ -82,13 +113,13 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _read() async {
     if (!widget.background) {
-      _now = widget.suite.read();
+      _now = suite.read();
       return;
     }
     if (_reading) return;
     _reading = true;
     try {
-      final now = await _readAside(widget.suite);
+      final now = await _readAside(suite);
       if (mounted) setState(() => _now = now);
     } finally {
       _reading = false;
@@ -98,21 +129,17 @@ class _HomePageState extends State<HomePage> {
   /// In an isolate, since a busy database can take a moment.
   static Future<Snapshot> _readAside(Suite suite) => Isolate.run(suite.read);
 
-  void _say(String text) => ScaffoldMessenger.of(context)
-    ..clearSnackBars()
-    ..showSnackBar(SnackBar(content: Text(text)));
-
   Future<void> _open(StowApp app, [String? link]) async {
     try {
       if (_now?.apps[app]?.installed != true) {
-        return await widget.suite.browse(app.page);
+        return await suite.browse(app.page);
       }
-      await widget.suite.open(app, link);
+      await suite.open(app, link);
     } on Exception catch (e) {
-      if (mounted) _say('${app.title} didn\'t open: $e');
+      if (mounted) say(context, '${app.title} didn\'t open: $e');
       return;
     }
-    if (_closeAfter) {
+    if (model.closeAfter) {
       // Closing at once would keep the app from coming to the front.
       await Future<void>.delayed(const Duration(seconds: 2));
       await ServicesBinding.instance.exitApplication(AppExitType.required);
@@ -121,14 +148,65 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  void _setCloseAfter(bool on) {
-    setState(() => _closeAfter = on);
-    try {
-      _settings.parent.createSync(recursive: true);
-      _settings.writeAsStringSync(jsonEncode({'closeAfter': on}));
-    } on FileSystemException catch (e) {
-      _say('This choice couldn\'t be saved: ${e.message}');
+  /// What the box can do with what is typed in it, the likeliest first.
+  List<(String, StowApp, String)> get _choices {
+    final typed = _box.text.trim();
+    if (typed.isEmpty) return [];
+    if (!isWebLink(typed) || typed.contains(RegExp(r'\s'))) {
+      return [
+        ('Search everything', StowApp.findstow, stowLink('findstow://search', {'q': typed}))
+      ];
     }
+    final video =
+        ('Download with Reelstow', StowApp.reelstow, stowLink('reelstow://add', {'url': typed}));
+    final article =
+        ('Save the article', StowApp.sitestow, stowLink('sitestow://save', {'url': typed}));
+    return isVideoLink(typed) ? [video, article] : [article, video];
+  }
+
+  Future<void> _send((String, StowApp, String) choice) async {
+    final (_, app, link) = choice;
+    if (_now?.apps[app]?.installed != true) {
+      return say(context, '${app.title} isn\'t installed.');
+    }
+    setState(_box.clear);
+    await _open(app, link);
+  }
+
+  Future<void> _newProject() async {
+    final name = await askName(context, 'New project');
+    if (name == null || !mounted) return;
+    final project = Project(name);
+    model.change(() => model.projects.all.add(project));
+    showProject(context, model, project);
+  }
+
+  Widget _boxed(BuildContext context) {
+    final choices = _choices;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      TextField(
+        controller: _box,
+        autofocus: true,
+        onChanged: (_) => setState(() {}),
+        onSubmitted: (_) {
+          if (_choices.firstOrNull case final first?) _send(first);
+        },
+        decoration: const InputDecoration(
+            prefixIcon: Icon(Icons.search),
+            border: OutlineInputBorder(),
+            hintText: 'Search everything, or paste a web address'),
+      ),
+      if (choices.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: Wrap(spacing: 8, runSpacing: 8, children: [
+            for (final (i, c) in choices.indexed)
+              i == 0
+                  ? FilledButton(onPressed: () => _send(c), child: Text(c.$1))
+                  : OutlinedButton(onPressed: () => _send(c), child: Text(c.$1)),
+          ]),
+        ),
+    ]);
   }
 
   @override
@@ -142,10 +220,9 @@ class _HomePageState extends State<HomePage> {
             LogicalKeyboardKey(LogicalKeyboardKey.digit1.keyId + i),
             LogicalKeyboardKey(LogicalKeyboardKey.numpad1.keyId + i),
           ])
-            SingleActivator(key): () => _open(app),
+            SingleActivator(key, control: true): () => _open(app),
       },
       child: Focus(
-        autofocus: true,
         child: Scaffold(
           body: now == null
               ? const Center(child: CircularProgressIndicator())
@@ -170,9 +247,14 @@ class _HomePageState extends State<HomePage> {
                                 child: Text('Close after opening an app',
                                     textAlign: TextAlign.end)),
                             const SizedBox(width: 8),
-                            Switch(value: _closeAfter, onChanged: _setCloseAfter),
+                            Switch(
+                                value: model.closeAfter,
+                                onChanged: (v) =>
+                                    model.saveSettings(() => model.closeAfter = v)),
                           ]),
                         ),
+                        const SliverToBoxAdapter(child: SizedBox(height: 16)),
+                        SliverToBoxAdapter(child: _boxed(context)),
                         const SliverToBoxAdapter(child: SizedBox(height: 16)),
                         grid(140, [
                           for (final (i, app) in StowApp.values.indexed)
@@ -182,6 +264,30 @@ class _HomePageState extends State<HomePage> {
                                 status: now.apps[app]!,
                                 onOpen: () => _open(app)),
                         ]),
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 28, bottom: 12),
+                            child: Row(children: [
+                              Expanded(child: Text('Projects', style: text.titleLarge)),
+                              TextButton.icon(
+                                  onPressed: _newProject,
+                                  icon: const Icon(Icons.add),
+                                  label: const Text('New project')),
+                            ]),
+                          ),
+                        ),
+                        SliverToBoxAdapter(
+                          child: model.projects.all.isEmpty
+                              ? const Text('A project gathers scenes, articles, book pages and '
+                                  'podcast moments about one thing.')
+                              : Wrap(spacing: 8, runSpacing: 8, children: [
+                                  for (final x in model.projects.all)
+                                    ActionChip(
+                                        avatar: const Icon(Icons.folder_outlined, size: 18),
+                                        label: Text(x.name),
+                                        onPressed: () => showProject(context, model, x)),
+                                ]),
+                        ),
                         if (now.recent.isNotEmpty) ...[
                           SliverToBoxAdapter(
                             child: Padding(
@@ -200,11 +306,37 @@ class _HomePageState extends State<HomePage> {
                                       maxLines: 1, overflow: TextOverflow.ellipsis),
                                   subtitle: Text(r.detail,
                                       maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  trailing: IconButton(
+                                      tooltip: 'Add to a project',
+                                      onPressed: () => keepIn(
+                                          context,
+                                          model,
+                                          Kept(title: r.title, from: r.detail, link: r.link)),
+                                      icon: const Icon(Icons.create_new_folder_outlined)),
                                   onTap: () => _open(r.app, r.link),
                                 ),
                               ),
                           ]),
                         ],
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 24),
+                            child: Row(children: [
+                              Expanded(
+                                  child: Text(model.lastBackup == null
+                                      ? 'Not backed up yet'
+                                      : 'Backed up ${ago(model.lastBackup!)}')),
+                              const SizedBox(width: 12),
+                              OutlinedButton.icon(
+                                  onPressed: () => showDialog<void>(
+                                      context: context,
+                                      barrierDismissible: false,
+                                      builder: (_) => BackupDialog(model: model)),
+                                  icon: const Icon(Icons.save_outlined),
+                                  label: const Text('Back up…')),
+                            ]),
+                          ),
+                        ),
                       ]),
                     ),
                   ]);
@@ -235,7 +367,7 @@ class _AppCard extends StatelessWidget {
       child: Tooltip(
         waitDuration: const Duration(milliseconds: 700),
         message: status.installed
-            ? '${app.title} ${status.version} (key $number)'
+            ? '${app.title} ${status.version} (Ctrl+$number)'
             : app.page,
         child: InkWell(
           onTap: onOpen,
